@@ -3,18 +3,36 @@ from utils.quant_utils import damping
 
 
 def get_cholesky_of_inverse(H):
+    """Compute upper-triangular U such that U.T @ U = H^{-1}.
+
+    For positive-definite H with Cholesky factor L (H = L @ L.T), the unique
+    upper-triangular Cholesky factor of H^{-1} is U = L^{-1}, because:
+        U.T @ U = L^{-T} @ L^{-1} = (L @ L.T)^{-1} = H^{-1}
+
+    L^{-1} is computed via torch.linalg.solve_triangular (L @ X = I → X = L^{-1}),
+    which is thread-safe and supports batched inputs for GPU parallelism across heads.
+    """
+    d = H.shape[-1]
+    eye = torch.eye(d, device=H.device, dtype=H.dtype).expand_as(H)
+
+    try:
+        # Fast path: one batched solve — parallelises across heads on GPU
+        L = torch.linalg.cholesky(H)
+        return torch.linalg.solve_triangular(L, eye, upper=False)
+    except torch.linalg.LinAlgError:
+        pass
+
+    # Slow path: per-head with adaptive damping for ill-conditioned heads
     U = torch.zeros_like(H)
     for i in range(len(H)):
-        compute_cholesky = False
-        while not compute_cholesky:
+        done = False
+        while not done:
             try:
-                U[i] = torch.linalg.cholesky(
-                    torch.cholesky_inverse(torch.linalg.cholesky(H[i])), upper=True
-                )
-                compute_cholesky = True
-            except:
+                L_i = torch.linalg.cholesky(H[i])
+                U[i] = torch.linalg.solve_triangular(L_i, eye[i], upper=False)
+                done = True
+            except torch.linalg.LinAlgError:
                 H[i] = damping(H[i])
-    
     return U
 
 
